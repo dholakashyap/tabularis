@@ -12,6 +12,7 @@
 //! Each run creates two UUID-named databases and drops only those.
 
 use futures::FutureExt;
+use serde_json::json;
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::{Connection, Executor, MySqlConnection, Row};
 use std::net::IpAddr;
@@ -20,7 +21,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tabularis_lib::application::database_transfers::{
-    dump_database, import_database, DumpCancellationState, DumpDestination, ImportSource,
+    cancel_job, dump_database, import_database, DumpCancellationState, DumpDestination,
+    ImportSource, JobKind,
 };
 use tabularis_lib::application::table_transfers::{
     export_table, import_table, IfTableExists, TableExportDestination, TableExportOptions,
@@ -816,6 +818,140 @@ async fn database_dump_never_writes_a_large_value_as_null() {
     execute(
         &mut connection,
         &format!("DROP DATABASE IF EXISTS {}", quoted(&source)),
+    )
+    .await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// A row saved in the grid after "Run SQL File" failed or was cancelled is
+/// committed, and later statements run with the usual session settings.
+#[tokio::test]
+#[ignore = "requires an explicitly configured disposable local MySQL/MariaDB server with TLS"]
+async fn edits_after_an_unfinished_import_are_committed() {
+    assert_eq!(required_env(""), "1", "set TABULARIS_TEST_MYSQL=1");
+    let host = required_env("_HOST");
+    let port: u16 = required_env("_PORT").parse().expect("valid MySQL port");
+    let username = required_env("_USER");
+    let password = required_env("_PASSWORD");
+    let options = MySqlConnectOptions::new()
+        .host(&host)
+        .port(port)
+        .username(&username)
+        .password(&password)
+        .ssl_mode(MySqlSslMode::Required);
+    let mut connection = MySqlConnection::connect_with(&options)
+        .await
+        .expect("cannot connect to the explicitly configured TLS test server");
+
+    tabularis_lib::drivers::registry::register_driver(mysql::MysqlDriver::new()).await;
+    let database = format!(
+        "tabularis_import_{}",
+        uuid::Uuid::new_v4().simple().to_string()
+    );
+    let params = ConnectionParams {
+        driver: "mysql".into(),
+        host: Some(host),
+        port: Some(port),
+        username: Some(username),
+        password: Some(password),
+        database: DatabaseSelection::Single(database.clone()),
+        ssl_mode: Some("required".into()),
+        ..Default::default()
+    };
+    // The grid and the editor share the import's pool.
+    let pooled = ConnectionParams {
+        connection_id: Some("mysql".into()),
+        ..params.clone()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = runtime(temp.path(), &params);
+
+    let outcome = AssertUnwindSafe(async {
+        execute(
+            &mut connection,
+            &format!("CREATE DATABASE {}", quoted(&database)),
+        )
+        .await;
+        let items = format!("{}.items", quoted(&database));
+        execute(
+            &mut connection,
+            &format!("CREATE TABLE {items} (id int PRIMARY KEY, name varchar(20))"),
+        )
+        .await;
+
+        let path = temp.path().join("script.sql");
+        for (id, last_statement) in [(1, "INSERT INTO missing VALUES (1)"), (2, "DO SLEEP(5)")] {
+            std::fs::write(
+                &path,
+                format!("INSERT INTO items VALUES (10, 'file');\n{last_statement};\n"),
+            )
+            .unwrap();
+            let state = DumpCancellationState::default();
+            let import = import_database(
+                &runtime,
+                &state,
+                None,
+                "mysql".to_string(),
+                ImportSource::ServerPath(path.clone()),
+                None,
+                None,
+                false,
+            );
+            let cancel_once_asleep = async {
+                let sleeping = format!(
+                    "SELECT info FROM information_schema.PROCESSLIST \
+                     WHERE db = '{database}' AND info LIKE 'DO SLEEP%'"
+                );
+                while last_statement.starts_with("DO SLEEP")
+                    && text_rows(&mut connection, &sleeping).await.is_empty()
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                if last_statement.starts_with("DO SLEEP") {
+                    cancel_job(&state, None, JobKind::Import, "mysql").expect("cancel");
+                }
+            };
+            let (imported, ()) = tokio::join!(import, cancel_once_asleep);
+            imported.expect_err("the import does not finish");
+
+            let row = [("id", json!(id)), ("name", json!("grid"))]
+                .map(|(column, value)| (column.to_string(), value));
+            assert_eq!(
+                mysql::insert_record(&pooled, "items", row.into(), 1024).await,
+                Ok(1)
+            );
+            // Another connection only sees what was committed.
+            let committed = text_rows(
+                &mut connection,
+                &format!("SELECT name FROM {items} WHERE id IN ({id}, 10)"),
+            )
+            .await;
+            assert_eq!(
+                committed,
+                [[Some("grid".to_string())]],
+                "after {last_statement}"
+            );
+            let session = mysql::execute_query(
+                &pooled,
+                "SELECT @@autocommit, @@foreign_key_checks, @@unique_checks",
+                None,
+                1,
+                None,
+            )
+            .await
+            .expect("read the session settings");
+            assert_eq!(session.rows, [[json!(1), json!(1), json!(1)]]);
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    close_pool(&pooled).await;
+    execute(
+        &mut connection,
+        &format!("DROP DATABASE IF EXISTS {}", quoted(&database)),
     )
     .await;
     if let Err(panic) = outcome {
